@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="pt-br">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Documento</title>
+  <style>
+    :root{
+      --radius: 150px;
+      --x: 50%;
+      --y: 50%;
+      --uv: 0;              /* 0..1 (controlado via JS) */
+      --soft: 0.72;         /* suavidade da borda */
+    }
+
+    html, body{
+      margin:0;
+      height:100%;
+      background:#000;
+      overflow:hidden;
+    }
+
+    .stage{
+      position:fixed;
+      inset:0;
+      user-select:none;
+      cursor: crosshair;
+    }
+
+    .layer{
+      position:absolute;
+      inset:0;
+      background-size:cover;
+      background-position:center;
+      background-repeat:no-repeat;
+    }
+
+    .base{ background-image:url("base.jpg"); }
+
+    .reveal{
+      background-image:url("reveal.jpg");
+      opacity: var(--uv);
+      transition: opacity .12s linear;
+      will-change: opacity;
+
+      /* máscara circular seguindo o mouse */
+      -webkit-mask-image: radial-gradient(
+        circle var(--radius) at var(--x) var(--y),
+        rgba(0,0,0,1) 0%,
+        rgba(0,0,0,1) calc(var(--soft) * 100% - 10%),
+        rgba(0,0,0,0) calc(var(--soft) * 100% + 8%)
+      );
+      mask-image: radial-gradient(
+        circle var(--radius) at var(--x) var(--y),
+        rgba(0,0,0,1) 0%,
+        rgba(0,0,0,1) calc(var(--soft) * 100% - 10%),
+        rgba(0,0,0,0) calc(var(--soft) * 100% + 8%)
+      );
+
+      filter: brightness(calc(0.9 + var(--uv) * 0.25));
+    }
+
+    /* Halo UV (hotspot central + glow externo) */
+    .uv-light{
+      position:absolute;
+      inset:0;
+      pointer-events:none;
+      opacity: var(--uv);
+      transition: opacity .12s linear;
+      mix-blend-mode: screen;
+      will-change: opacity, background;
+
+      background:
+        radial-gradient(
+          circle calc(var(--radius) * 0.35) at var(--x) var(--y),
+          rgba(230, 170, 255, 0.55) 0%,
+          rgba(190, 80, 255, 0.25) 55%,
+          rgba(190, 80, 255, 0.00) 100%
+        ),
+        radial-gradient(
+          circle calc(var(--radius) * 0.95) at var(--x) var(--y),
+          rgba(190, 80, 255, 0.38) 0%,
+          rgba(150, 0, 255, 0.18) 45%,
+          rgba(120, 0, 255, 0.00) 72%
+        );
+      filter: saturate(1.4) blur(0.2px);
+    }
+
+    /* Canvas do ruído visual (por cima) */
+    canvas#uvNoise{
+      position:absolute;
+      inset:0;
+      pointer-events:none;
+      opacity: var(--uv);
+      transition: opacity .12s linear;
+      mix-blend-mode: screen;
+    }
+  </style>
+</head>
+
+<body>
+  <div class="stage" id="stage">
+    <div class="layer base"></div>
+    <div class="layer reveal"></div>
+    <div class="uv-light"></div>
+    <canvas id="uvNoise"></canvas>
+  </div>
+
+  <script>
+    const stage = document.getElementById('stage');
+    const canvas = document.getElementById('uvNoise');
+    const ctx = canvas.getContext('2d', { alpha: true });
+
+    // ======== CONFIG ========
+    const RADIUS_BASE = 150;      // px
+    const JITTER_PX = 1.2;        // tremidinha
+    const ON_DELAY_MS = 120;      // delay pra “acender”
+    const FADE_IN = 0.18;         // velocidade de subida (quanto maior, mais rápido)
+    const FADE_OUT = 0.08;        // velocidade de descida (mais lento = mais “descarrega”)
+
+    // ======== ESTADO ========
+    let pointer = { x: window.innerWidth/2, y: window.innerHeight/2 };
+    let heldU = false;
+    let uvTarget = 0;     // 0 ou 1
+    let uvValue = 0;      // 0..1 suavizado
+    let onTimer = null;
+
+    // borda orgânica (micro variação no "soft" e radius)
+    let soft = 0.72;
+    let radius = RADIUS_BASE;
+
+    // ======== FUNÇÕES ========
+    function resize(){
+      canvas.width = window.innerWidth * devicePixelRatio;
+      canvas.height = window.innerHeight * devicePixelRatio;
+      ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    function setCSSFromPointer(x, y){
+      const w = window.innerWidth, h = window.innerHeight;
+      stage.style.setProperty('--x', (x / w) * 100 + '%');
+      stage.style.setProperty('--y', (y / h) * 100 + '%');
+    }
+
+    function lerp(a,b,t){ return a + (b-a)*t; }
+
+    // ======== RUÍDO VISUAL (canvas) ========
+    function drawNoise(){
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+
+      ctx.clearRect(0,0,w,h);
+
+      if (uvValue <= 0.001) return;
+
+      // recorta só no círculo do feixe
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(pointer.x, pointer.y, radius * 0.95, 0, Math.PI*2);
+      ctx.clip();
+
+      // grão: vários pontinhos aleatórios
+      const dots = Math.floor(900 * uvValue); // densidade
+      for (let i=0; i<dots; i++){
+        const angle = Math.random() * Math.PI * 2;
+        const r = Math.pow(Math.random(), 0.55) * radius; // mais concentração no centro
+        const x = pointer.x + Math.cos(angle) * r;
+        const y = pointer.y + Math.sin(angle) * r;
+
+        const a = (Math.random() * 0.18 + 0.04) * uvValue;
+        ctx.fillStyle = `rgba(200,120,255,${a})`;
+        ctx.fillRect(x, y, 1, 1);
+      }
+
+      // um “brilho” suave + levemente irregular
+      const grad = ctx.createRadialGradient(pointer.x, pointer.y, radius*0.15, pointer.x, pointer.y, radius);
+      grad.addColorStop(0, `rgba(230,170,255,${0.10 * uvValue})`);
+      grad.addColorStop(1, `rgba(120,0,255,0)`);
+      ctx.fillStyle = grad;
+      ctx.fillRect(pointer.x - radius, pointer.y - radius, radius*2, radius*2);
+
+      ctx.restore();
+    }
+
+    // ======== SOM UV (WebAudio) ========
+    let audio = null;
+    function ensureAudio(){
+      if (audio) return audio;
+
+      const AudioContext = window.AudioContext || window.webkitAudioContext;
+      const ac = new AudioContext();
+
+      // "buzz" base (oscillator)
+      const osc = ac.createOscillator();
+      osc.type = 'sawtooth';
+      osc.frequency.value = 70;
+
+      // harmônico
+      const osc2 = ac.createOscillator();
+      osc2.type = 'square';
+      osc2.frequency.value = 140;
+
+      const low = ac.createBiquadFilter();
+      low.type = 'lowpass';
+      low.frequency.value = 2200;
+      low.Q.value = 0.7;
+
+      const mix = ac.createGain();
+      const gain = ac.createGain();
+      gain.gain.value = 0.0001; // começa mudo
+
+      // conexões
+      osc.connect(mix);
+      osc2.connect(mix);
+
+      mix.connect(low);
+      low.connect(gain);
+      gain.connect(ac.destination);
+
+      osc.start();
+      osc2.start();
+
+      audio = { ac, gain };
+      return audio;
+    }
+
+    function setAudioLevel(v){
+      if (!audio) return;
+      const now = audio.ac.currentTime;
+      // rampa suave, sem "click"
+      audio.gain.gain.cancelScheduledValues(now);
+      audio.gain.gain.linearRampToValueAtTime(0.00005 + v * 0.008, now + 0.08);
+    }
+
+    // ======== DESLIGAR COM SEGURANÇA (se perder foco/keyup não disparar) ========
+    function turnOff(){
+      heldU = false;
+      clearTimeout(onTimer);
+      uvTarget = 0;
+      setAudioLevel(0); // garante som zerado
+    }
+    window.addEventListener('blur', turnOff);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) turnOff();
+    });
+
+    // ======== INPUT ========
+    window.addEventListener('mousemove', (e) => {
+      pointer.x = e.clientX;
+      pointer.y = e.clientY;
+    }, { passive:true });
+
+    window.addEventListener('touchmove', (e) => {
+      const t = e.touches[0];
+      if (!t) return;
+      pointer.x = t.clientX;
+      pointer.y = t.clientY;
+    }, { passive:true });
+
+    // Pressiona U -> espera um pouco -> liga (se continuar segurando)
+    window.addEventListener('keydown', async (e) => {
+      if (e.repeat) return;
+      if (e.key.toLowerCase() !== 'u') return;
+
+      heldU = true;
+
+      // cria/ativa áudio (precisa de gesto do usuário)
+      const a = ensureAudio();
+      if (a.ac.state === 'suspended') {
+        try { await a.ac.resume(); } catch {}
+      }
+
+      clearTimeout(onTimer);
+      onTimer = setTimeout(() => {
+        if (heldU) uvTarget = 1;
+      }, ON_DELAY_MS);
+    });
+
+    // Solta U -> desliga
+    window.addEventListener('keyup', (e) => {
+      if (e.key.toLowerCase() !== 'u') return;
+      turnOff();
+    });
+
+    // ======== LOOP (suavização + tremida + organic edge) ========
+    function tick(){
+      // suaviza UV (subida rápida / descida mais lenta)
+      const speed = (uvTarget > uvValue) ? FADE_IN : FADE_OUT;
+      uvValue = lerp(uvValue, uvTarget, speed);
+
+      // tremidinha no feixe (só quando UV acesa)
+      const j = JITTER_PX * uvValue;
+      const jx = (Math.random() * 2 - 1) * j;
+      const jy = (Math.random() * 2 - 1) * j;
+
+      // borda orgânica (micro variação)
+      soft = lerp(soft, 0.70 + Math.random()*0.06, 0.06);
+      radius = lerp(radius, RADIUS_BASE + (Math.random()*6 - 3) * uvValue, 0.08);
+
+      stage.style.setProperty('--uv', uvValue.toFixed(4));
+      stage.style.setProperty('--soft', soft.toFixed(3));
+      stage.style.setProperty('--radius', radius.toFixed(1) + 'px');
+
+      setCSSFromPointer(pointer.x + jx, pointer.y + jy);
+
+      // som acompanha a intensidade
+      setAudioLevel(uvValue);
+
+      // ruído visual
+      drawNoise();
+
+      requestAnimationFrame(tick);
+    }
+    tick();
+  </script>
+</body>
+</html>
